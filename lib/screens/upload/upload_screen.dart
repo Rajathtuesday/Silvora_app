@@ -5,14 +5,26 @@ import 'dart:convert';
 import 'package:cryptography/cryptography.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../services/upload_service.dart';
+import '../../services/upload_queue.dart';
 import '../../services/integrity_service.dart';
 import '../files/file_list_screen.dart';
 import '../../state/secure_state.dart';
 import '../../crypto/hkdf.dart';
 import '../../theme/silvora_theme.dart';
+
+/// What one file's upload came to.
+enum _Outcome { done, stopped, problem }
+
+class _Result {
+  const _Result(this.outcome, [this.message]);
+  final _Outcome outcome;
+  final String? message;
+
+  static const done = _Result(_Outcome.done);
+  static const stopped = _Result(_Outcome.stopped);
+}
 
 class UploadScreen extends StatefulWidget {
   const UploadScreen({super.key});
@@ -22,12 +34,18 @@ class UploadScreen extends StatefulWidget {
 }
 
 class _UploadScreenState extends State<UploadScreen> {
-  File? _selectedFile;
+  // Several files, one after another (services/upload_queue.dart).
+  final UploadQueue _queue = UploadQueue();
+  UploadItem? _current;
   bool _isUploading = false;
-  double _progress = 0.0;
 
   static const int chunkSize = 2 * 1024 * 1024; // 2MB chunks
   final Xchacha20 _algorithm = Xchacha20.poly1305Aead();
+
+  /// The screen is still open and the vault still unlocked. The vault locks
+  /// when the screen turns off (main.dart); an upload then stops where it
+  /// is and resumes from its last chunk after the next unlock.
+  bool get _stillHere => mounted && SecureState.isUnlocked;
 
   @override
   void initState() {
@@ -36,57 +54,74 @@ class _UploadScreenState extends State<UploadScreen> {
   }
 
   Future<void> _checkForPendingUpload() async {
-    final prefs = await SharedPreferences.getInstance();
-    final activeId   = prefs.getString("active_upload_id");
-    final activePath = prefs.getString("active_upload_path");
+    final pending = await PendingUploads.load();
+    if (pending.isEmpty || !mounted) return;
 
-    if (activeId != null && activePath != null && mounted) {
-      final file = File(activePath);
-      if (!file.existsSync()) {
-        await prefs.remove("active_upload_id");
-        await prefs.remove("active_upload_path");
-        _showSnack("Pending file no longer exists locally. Discarding.", isError: true);
-        return;
-      }
-
-      final resume = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: SilvoraColors.card2,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Text("Pending Upload", style: TextStyle(color: SilvoraColors.textPrimary, fontWeight: FontWeight.bold)),
-          content: Text(
-            "An interrupted upload was detected:\n${file.path.split(Platform.pathSeparator).last}\n\nWould you like to resume securely?",
-            style: const TextStyle(color: SilvoraColors.textSecondary, height: 1.5),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () {
-                prefs.remove("active_upload_id");
-                prefs.remove("active_upload_path");
-                Navigator.pop(ctx, false);
-              },
-              child: const Text("Discard", style: TextStyle(color: SilvoraColors.error)),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text("Resume", style: TextStyle(color: SilvoraColors.primaryLight, fontWeight: FontWeight.bold)),
-            ),
-          ],
-        ),
-      );
-
-      if (resume == true && mounted) {
-        setState(() => _selectedFile = file);
-        await _startEncryptionAndUpload(activeId);
+    final items = <UploadItem>[];
+    var missing = 0;
+    if (pending.activeId != null && pending.activePath != null) {
+      final file = File(pending.activePath!);
+      if (file.existsSync()) {
+        items.add(UploadItem(path: file.path, size: file.lengthSync(), uploadId: pending.activeId));
+      } else {
+        missing += 1;
       }
     }
-  }
+    for (final path in pending.waiting) {
+      if (items.any((i) => i.path == path)) continue;
+      final file = File(path);
+      if (file.existsSync()) {
+        items.add(UploadItem(path: path, size: file.lengthSync()));
+      } else {
+        missing += 1;
+      }
+    }
+    if (missing > 0) {
+      _showSnack(
+        missing == 1
+            ? "Pending file no longer exists locally. Discarding."
+            : "$missing pending files no longer exist locally. Discarding.",
+        isError: true,
+      );
+    }
+    if (items.isEmpty) {
+      await PendingUploads.clearAll();
+      return;
+    }
+    if (!mounted) return;
 
-  Future<void> _clearPending() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove("active_upload_id");
-    await prefs.remove("active_upload_path");
+    final names = items.take(3).map((i) => i.name).join("\n");
+    final more = items.length > 3 ? "\nand ${items.length - 3} more" : "";
+    final resume = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: SilvoraColors.card2,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Text("Pending Upload", style: TextStyle(color: SilvoraColors.textPrimary, fontWeight: FontWeight.bold)),
+        content: Text(
+          "${items.length == 1 ? "An interrupted upload was detected" : "Interrupted uploads were detected"}:\n"
+          "$names$more\n\nWould you like to resume securely?",
+          style: const TextStyle(color: SilvoraColors.textSecondary, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text("Discard", style: TextStyle(color: SilvoraColors.error)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text("Resume", style: TextStyle(color: SilvoraColors.primaryLight, fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+
+    if (resume == true && mounted) {
+      setState(() => _queue.add(items));
+      await _uploadAll();
+    } else if (resume == false) {
+      await PendingUploads.clearAll();
+    }
   }
 
   void _showSnack(String msg, {bool isError = false}) {
@@ -100,14 +135,27 @@ class _UploadScreenState extends State<UploadScreen> {
     );
   }
 
-  Future<void> _pickFile() async {
-    final result = await FilePicker.platform.pickFiles();
-    if (result?.files.single.path == null) return;
+  Future<void> _pickFiles() async {
+    final result = await FilePicker.platform.pickFiles(allowMultiple: true);
+    if (result == null || !mounted) return;
 
-    setState(() {
-      _selectedFile = File(result!.files.single.path!);
-      _progress = 0.0;
-    });
+    final picked = <UploadItem>[];
+    var unreadable = 0;
+    for (final file in result.files) {
+      final path = file.path;
+      if (path == null) {
+        unreadable += 1;
+        continue;
+      }
+      picked.add(UploadItem(path: path, size: file.size));
+    }
+    setState(() => _queue.add(picked));
+    if (unreadable > 0) {
+      _showSnack(
+        unreadable == 1 ? "1 file could not be read and was left out." : "$unreadable files could not be read and were left out.",
+        isError: true,
+      );
+    }
   }
 
   String _formatBytes(int bytes) {
@@ -122,38 +170,106 @@ class _UploadScreenState extends State<UploadScreen> {
     return "${d.toStringAsFixed(2)} ${suffixes[i]}";
   }
 
-  Future<void> _startEncryptionAndUpload([String? existingUploadId]) async {
-    if (_selectedFile == null || _isUploading) return;
+  void _setProgress(UploadItem item, double value) {
+    if (!mounted) return;
+    setState(() => item.progress = value);
+  }
 
-    final file    = _selectedFile!;
-    final fileLen = await file.length();
-    final filename = file.path.split(Platform.pathSeparator).last;
-
+  /// Uploads every file still to send, one at a time. Stops at the first
+  /// problem (no network, quota full), says what it was, and keeps the rest
+  /// in line for Retry or for the next time the screen opens.
+  Future<void> _uploadAll() async {
+    if (_isUploading || _queue.toSend == 0) return;
     setState(() {
+      _queue.retryFailed();
       _isUploading = true;
-      _progress = 0.01;
     });
 
-    String? uploadId = existingUploadId;
+    String? problem;
+    var stopped = false;
+    while (true) {
+      final item = _queue.next;
+      if (item == null) break;
+      if (!_stillHere) {
+        stopped = true;
+        break;
+      }
+      setState(() {
+        item.status = UploadStatus.uploading;
+        item.progress = 0.01;
+        _current = item;
+      });
+      // Until it has a server id, the file in flight is kept with the waiting ones.
+      await PendingUploads.setWaiting(_queue.waitingPaths());
 
+      final result = await _uploadOne(item);
+      if (result.outcome == _Outcome.done) {
+        if (mounted) {
+          setState(() {
+            item.status = UploadStatus.done;
+            item.progress = 1;
+          });
+        } else {
+          item.status = UploadStatus.done;
+        }
+        continue;
+      }
+      if (result.outcome == _Outcome.stopped) {
+        item.status = UploadStatus.waiting;
+        stopped = true;
+        break;
+      }
+      item.status = UploadStatus.failed;
+      item.problem = result.message;
+      problem = result.message;
+      break;
+    }
+
+    // Whatever happened, what is left is kept for next time.
+    await PendingUploads.setWaiting(_queue.waitingPaths());
+    if (!mounted) return;
+    setState(() {
+      _isUploading = false;
+      _current = null;
+    });
+    if (stopped) return;
+    if (problem != null) {
+      _showSnack(problem, isError: true);
+      return;
+    }
+    if (_queue.allDone) {
+      await PendingUploads.clearAll();
+      if (!mounted) return;
+      final n = _queue.items.length;
+      _showSnack(n == 1 ? "Vault encrypted and synchronized!" : "$n files encrypted and synchronized!");
+      Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => const FileListScreen()));
+    }
+  }
+
+  /// One file: encrypted chunk by chunk on the phone, sent, sealed with its
+  /// integrity manifest and committed. Resumes from the chunks the server
+  /// already has when the file has an upload id.
+  Future<_Result> _uploadOne(UploadItem item) async {
+    final file = File(item.path);
+    if (!file.existsSync()) return const _Result(_Outcome.problem, "This file is no longer on the phone.");
+    final fileLen = await file.length();
+    final existingUploadId = item.uploadId;
+
+    String? uploadId = existingUploadId;
     if (uploadId == null) {
       uploadId = await UploadService.startUpload(
-        filename:     filename,
+        filename:     item.name,
         fileSize:     fileLen,
         chunkSize:    chunkSize,
         securityMode: "zero_knowledge",
       );
-
       if (uploadId == null) {
-        _showSnack("Upload creation failed. Quota limit reached?", isError: true);
-        setState(() => _isUploading = false);
-        return;
+        return const _Result(_Outcome.problem, "Upload creation failed. Quota limit reached?");
       }
-
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString("active_upload_id", uploadId);
-      await prefs.setString("active_upload_path", file.path);
+      item.uploadId = uploadId;
     }
+    await PendingUploads.setActive(uploadId, item.path);
+    await PendingUploads.setWaiting(_queue.waitingPaths(except: item));
 
     final resumeInfo = await UploadService.resumeUpload(uploadId);
 
@@ -166,24 +282,19 @@ class _UploadScreenState extends State<UploadScreen> {
     // entire large file from scratch on the same flaky connection that
     // caused the original interruption.
     if (resumeInfo == null && existingUploadId != null) {
-      setState(() => _isUploading = false);
-      _showSnack("Couldn't check upload status. Will retry on resume.", isError: true);
-      return;
+      return const _Result(_Outcome.problem, "Couldn't check upload status. Will retry on resume.");
     }
 
     // App was killed after commit but before we cleared the pending marker:
     // the file is already safe on the server, so just finish cleanly.
     if (resumeInfo != null && resumeInfo.committed) {
-      await _clearPending();
-      if (!mounted) return;
-      _showSnack("Upload already completed.");
-      Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => const FileListScreen()));
-      return;
+      await PendingUploads.clearActive();
+      return _Result.done;
     }
+    if (!_stillHere) return _Result.stopped;
 
     final uploadedChunks = resumeInfo?.uploaded ?? <int>{};
     final totalChunks    = (fileLen / chunkSize).ceil();
-    final raf = await file.open();
 
     // Derive secure HKDF per-file key
     final fileKeyBytes = await hkdfSha256(
@@ -192,10 +303,12 @@ class _UploadScreenState extends State<UploadScreen> {
     );
     final secretKey = SecretKey(fileKeyBytes);
 
+    final raf = await file.open();
     try {
       for (int i = 0; i < totalChunks; i++) {
+        if (!_stillHere) return _Result.stopped;
         if (uploadedChunks.contains(i)) {
-          setState(() => _progress = (i + 1) / totalChunks);
+          _setProgress(item, (i + 1) / totalChunks);
           continue;
         }
 
@@ -218,19 +331,16 @@ class _UploadScreenState extends State<UploadScreen> {
           nonce:       Uint8List.fromList(nonce),
           mac:         Uint8List.fromList(box.mac.bytes),
         );
-
         if (!ok) throw Exception("Network error on chunk $i");
 
-        setState(() => _progress = (i + 1) / totalChunks);
+        _setProgress(item, (i + 1) / totalChunks);
       }
     } catch (e) {
-      setState(() => _isUploading = false);
-      _showSnack("Connection dropped. Upload paused — will auto-resume next time.", isError: true);
+      return const _Result(_Outcome.problem, "Connection dropped. Upload paused, will resume next time.");
+    } finally {
       await raf.close();
-      return;
     }
-
-    await raf.close();
+    if (!_stillHere) return _Result.stopped;
 
     // Build + upload the client-signed integrity manifest BEFORE commit. The
     // server refuses to commit a file without it, so download is always
@@ -242,32 +352,95 @@ class _UploadScreenState extends State<UploadScreen> {
       chunkSize: chunkSize,
     );
     if (!integrityOk) {
-      setState(() => _isUploading = false);
-      _showSnack("Couldn't seal the file's integrity manifest. Will retry on resume.", isError: true);
-      return;
+      return const _Result(_Outcome.problem, "Couldn't seal the file's integrity manifest. Will retry on resume.");
     }
 
     final committed = await UploadService.finishUpload(uploadId: uploadId);
     if (!committed) {
-      setState(() => _isUploading = false);
-      _showSnack("Final commit failed. Will resume on next attempt.", isError: true);
-      return;
+      return const _Result(_Outcome.problem, "Final commit failed. Will resume on next attempt.");
     }
 
-    await _clearPending();
+    await PendingUploads.clearActive();
+    return _Result.done;
+  }
 
-    if (!mounted) return;
-    _showSnack("Vault encrypted and synchronized!");
-    Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => const FileListScreen()));
+  /// Takes a file off the list, and off what is kept for the next resume.
+  Future<void> _remove(UploadItem item) async {
+    if (!_queue.remove(item.path)) return;
+    setState(() {});
+    final pending = await PendingUploads.load();
+    if (item.uploadId != null && pending.activeId == item.uploadId) await PendingUploads.clearActive();
+    await PendingUploads.setWaiting(_queue.waitingPaths());
+  }
+
+  Widget _statusIcon(UploadItem item) {
+    final removable = !_isUploading && (item.status == UploadStatus.waiting || item.status == UploadStatus.failed);
+    if (removable) {
+      return IconButton(
+        tooltip: "Remove ${item.name}",
+        icon: const Icon(Icons.close_rounded, color: SilvoraColors.textSecondary, size: 20),
+        onPressed: () => _remove(item),
+      );
+    }
+    switch (item.status) {
+      case UploadStatus.done:
+        return const Icon(Icons.check_circle_rounded, color: SilvoraColors.success, size: 20);
+      case UploadStatus.failed:
+        return const Icon(Icons.error_outline_rounded, color: SilvoraColors.error, size: 20);
+      case UploadStatus.uploading:
+        return Text(
+          "${(item.progress * 100).toStringAsFixed(0)}%",
+          style: const TextStyle(color: SilvoraColors.primaryLight, fontWeight: FontWeight.w600, fontSize: 12),
+        );
+      case UploadStatus.waiting:
+        return const Icon(Icons.schedule_rounded, color: SilvoraColors.textMuted, size: 20);
+    }
+  }
+
+  Widget _fileRow(UploadItem item) {
+    return Container(
+      constraints: const BoxConstraints(minHeight: 48),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: SilvoraColors.border)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.insert_drive_file_outlined, color: SilvoraColors.textSecondary, size: 20),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  item.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: SilvoraColors.textPrimary, fontSize: 14, fontWeight: FontWeight.w500),
+                ),
+                Text(
+                  item.problem ?? _formatBytes(item.size),
+                  style: TextStyle(
+                    color: item.problem != null ? SilvoraColors.error : SilvoraColors.textSecondary,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          _statusIcon(item),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final filePreview = _selectedFile;
-    final fileSize    = filePreview != null ? filePreview.lengthSync() : 0;
-    final fileName    = filePreview != null
-        ? filePreview.path.split(Platform.pathSeparator).last
-        : 'No file selected';
+    final hasFiles = !_queue.isEmpty;
+    final count = _queue.items.length;
+    final current = _current;
+    final toSend = _queue.toSend;
 
     return Scaffold(
       backgroundColor: SilvoraColors.bg,
@@ -286,7 +459,7 @@ class _UploadScreenState extends State<UploadScreen> {
 
                 // ── Pick Area ──────────────────────────────
                 GestureDetector(
-                  onTap: _isUploading ? null : _pickFile,
+                  onTap: _isUploading ? null : _pickFiles,
                   child: AnimatedContainer(
                     duration: const Duration(milliseconds: 200),
                     padding: const EdgeInsets.all(32),
@@ -294,7 +467,7 @@ class _UploadScreenState extends State<UploadScreen> {
                       color: SilvoraColors.surface,
                       borderRadius: BorderRadius.circular(20),
                       border: Border.all(
-                        color: filePreview == null
+                        color: !hasFiles
                             ? SilvoraColors.border
                             : SilvoraColors.primary.withValues(alpha: 0.5),
                         width: 1.5,
@@ -303,37 +476,54 @@ class _UploadScreenState extends State<UploadScreen> {
                     child: Column(
                       children: [
                         Icon(
-                          filePreview == null ? Icons.folder_open_outlined : Icons.insert_drive_file_rounded,
+                          !hasFiles ? Icons.folder_open_outlined : Icons.file_copy_rounded,
                           size: 64,
-                          color: filePreview == null ? SilvoraColors.textMuted : SilvoraColors.primaryLight,
+                          color: !hasFiles ? SilvoraColors.textMuted : SilvoraColors.primaryLight,
                         ),
                         const SizedBox(height: 16),
                         Text(
-                          fileName,
+                          !hasFiles
+                              ? 'No file selected'
+                              : (count == 1 ? _queue.items.first.name : "$count files"),
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             fontSize: 16,
-                            fontWeight: filePreview == null ? FontWeight.normal : FontWeight.w600,
-                            color: filePreview == null ? SilvoraColors.textMuted : SilvoraColors.textPrimary,
+                            fontWeight: !hasFiles ? FontWeight.normal : FontWeight.w600,
+                            color: !hasFiles ? SilvoraColors.textMuted : SilvoraColors.textPrimary,
                           ),
                         ),
-                        if (filePreview != null) ...[
+                        if (hasFiles) ...[
                           const SizedBox(height: 6),
                           Text(
-                            _formatBytes(fileSize),
+                            _formatBytes(_queue.totalBytes),
                             style: const TextStyle(color: SilvoraColors.textSecondary, fontSize: 13),
                           ),
-                        ] else ...[
+                        ],
+                        if (!_isUploading) ...[
                           const SizedBox(height: 12),
-                          const Text(
-                            "Tap to browse files",
-                            style: TextStyle(color: SilvoraColors.primaryLight, fontWeight: FontWeight.w500),
+                          Text(
+                            !hasFiles ? "Tap to browse files (pick one or several)" : "Tap to add more files",
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: SilvoraColors.primaryLight, fontWeight: FontWeight.w500),
                           ),
-                        ]
+                        ],
                       ],
                     ),
                   ),
                 ),
+
+                // ── The files, each with what is happening to it ──
+                if (hasFiles) ...[
+                  const SizedBox(height: 16),
+                  Container(
+                    decoration: BoxDecoration(
+                      color: SilvoraColors.surface,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: SilvoraColors.border),
+                    ),
+                    child: Column(children: [for (final item in _queue.items) _fileRow(item)]),
+                  ),
+                ],
                 const SizedBox(height: 32),
 
                 // ── Security Badge ─────────────────────────
@@ -365,11 +555,11 @@ class _UploadScreenState extends State<UploadScreen> {
                 const SizedBox(height: 24),
 
                 // ── Progress / Button ─────────────────────
-                if (_isUploading) ...[
+                if (_isUploading && current != null) ...[
                   ClipRRect(
                     borderRadius: BorderRadius.circular(8),
                     child: LinearProgressIndicator(
-                      value: _progress,
+                      value: current.progress,
                       minHeight: 10,
                       backgroundColor: SilvoraColors.surface,
                       valueColor: const AlwaysStoppedAnimation<Color>(SilvoraColors.primary),
@@ -377,7 +567,8 @@ class _UploadScreenState extends State<UploadScreen> {
                   ),
                   const SizedBox(height: 16),
                   Text(
-                    "${(_progress * 100).toStringAsFixed(1)}%  —  Encrypting & Transmitting",
+                    "${count > 1 ? "File ${_queue.positionOf(current)} of $count · " : ""}"
+                    "${(current.progress * 100).toStringAsFixed(1)}% · Encrypting & Transmitting",
                     textAlign: TextAlign.center,
                     style: const TextStyle(
                       color: SilvoraColors.textSecondary,
@@ -387,9 +578,13 @@ class _UploadScreenState extends State<UploadScreen> {
                   ),
                 ] else ...[
                   ElevatedButton.icon(
-                    onPressed: filePreview == null ? null : _startEncryptionAndUpload,
-                    icon: const Icon(Icons.lock_outline),
-                    label: const Text("Encrypt & Upload to Vault"),
+                    onPressed: toSend == 0 ? null : _uploadAll,
+                    icon: Icon(_queue.count(UploadStatus.failed) > 0 ? Icons.refresh_rounded : Icons.lock_outline),
+                    label: Text(
+                      _queue.count(UploadStatus.failed) > 0
+                          ? (toSend == 1 ? "Retry Upload" : "Retry $toSend Files")
+                          : (toSend > 1 ? "Encrypt & Upload $toSend Files" : "Encrypt & Upload to Vault"),
+                    ),
                     style: ElevatedButton.styleFrom(
                       padding: const EdgeInsets.symmetric(vertical: 18),
                     ),

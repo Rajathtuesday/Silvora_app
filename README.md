@@ -17,7 +17,7 @@ This is the Flutter client. The companion Django backend lives in a separate rep
 
 The master key exists **only in memory** while the app is unlocked, held as a static field, and is explicitly zeroed out (overwritten with zeros, not just dereferenced) whenever the app locks. It's never written to disk. The master-key envelope itself, along with its KDF parameters, isn't cached on-device either: it's fetched fresh from the server every time you unlock, then decrypted locally. The only things that do persist on-device are your JWT access and refresh tokens, stored via `flutter_secure_storage` (OS Keychain on iOS, Keystore on Android), and a couple of non-sensitive bits of app state (pending-upload resume markers, the local Downloads index) in plain `shared_preferences`.
 
-The app auto-locks and wipes the in-memory master key if it's been backgrounded for a minute or more.
+The app locks and wipes the in-memory master key the moment the phone's screen turns off, and when it comes back after a minute or more in the background (Home, another app). The minute is measured with the longest of three clocks: Dart's stopwatch, the wall clock and Android's boot clock, which keeps counting while the phone sleeps and can't be changed by the user. The stopwatch alone stops during deep sleep, which is why a locked phone used to come back unlocked before 1.0.8.
 
 ### Files: upload, download, integrity
 
@@ -26,6 +26,8 @@ Files are chunked at 2MB. Each chunk is encrypted client-side with XChaCha20-Pol
 Alongside the file, the app builds and uploads a separate integrity manifest: a SHA-256 hash of every chunk's plaintext, encrypted with its own per-file integrity key. The server can't read this manifest, but it won't finalize an upload without one present. On download, every chunk is re-hashed after decryption and checked against the manifest; any mismatch, reorder, or truncation aborts the download rather than silently serving corrupted or tampered data. An older file with no manifest at all downloads unverified (treated as legacy); a manifest that existed once and has since gone missing is treated as tampering and fails hard, it does not quietly downgrade to unverified.
 
 Uploads are resumable: if the app is killed or loses connectivity mid-upload, relaunching offers to resume from wherever it left off, using the server's record of which chunk indices already arrived.
+
+Several files can be picked at once. They upload one at a time, each with its own key and manifest; the list of files still waiting is kept beside the resume marker, so a resume carries on with the rest of the batch.
 
 ### Networking
 

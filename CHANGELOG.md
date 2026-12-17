@@ -6,6 +6,17 @@ project history. For anything earlier, `git log` is the source of truth.
 
 ---
 
+## 2026-12-17 (1.0.8+9, not released yet)
+
+### Fixed
+- **Locking the phone did not lock Silvora.** The away timer used Dart's `Stopwatch`, which on Android counts on a clock that stops while the phone sleeps, so an hour with the screen off measured as a few seconds. Silvora now locks the moment the screen turns off (a screen-off listener in `MainActivity.kt`, channel `silvora/session_lock`), and when it comes back after more than a minute away it takes the longest of three clocks: the stopwatch, the wall clock and Android's boot clock (`SystemClock.elapsedRealtime`, which counts sleep and can't be changed by the user). Winding the phone's clock back still can't stretch the time. Tests: `test/auto_lock_timer_test.dart` (the sleep case fails on the old timer), `test/session_lock_test.dart`.
+- **Going to the Home screen or another app now locks Silvora after 1 minute away**, sleep included, by the same rule.
+
+### Added
+- **Upload several files at once.** The picker allows many files; each is encrypted and sent one at a time with the same resumable chunked upload, the screen shows "File X of N", files waiting or failed can be removed, and a failed file can be retried without sending the finished ones again. If the app closes mid-way, the next visit offers to resume the file that was half sent and the ones still waiting. Tests: `test/upload_queue_test.dart`.
+
+---
+
 ## 2026-10-10
 
 ### Released

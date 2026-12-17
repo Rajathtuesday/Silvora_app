@@ -1,64 +1,94 @@
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:silvora_app/utils/auto_lock_timer.dart';
+import 'support/fake_phone.dart';
+
+const minute = Duration(minutes: 1);
 
 void main() {
-  group('AutoLockTimer (2026-09-06 fix: monotonic, not wall-clock)', () {
-    test('does not report lock-worthy if resume happens without ever backgrounding', () {
-      final timer = AutoLockTimer();
-      expect(timer.shouldLockOnResume(const Duration(seconds: 1)), isFalse);
+  group('AutoLockTimer', () {
+    test('a resume without ever leaving never locks', () async {
+      final phone = Phone();
+      expect(await phone.timer().shouldLockOnResume(minute), isFalse);
     });
 
-    test('does not lock if resumed before the threshold elapses', () async {
-      final timer = AutoLockTimer();
+    test('back within the minute: no lock', () async {
+      final phone = Phone();
+      final timer = phone.timer();
       timer.markBackgrounded();
-      await Future.delayed(const Duration(milliseconds: 10));
-
-      expect(timer.shouldLockOnResume(const Duration(seconds: 5)), isFalse);
+      phone.awake(const Duration(seconds: 20));
+      expect(await timer.shouldLockOnResume(minute), isFalse);
     });
 
-    test('locks if resumed after staying away at least the threshold', () async {
-      final timer = AutoLockTimer();
+    test('away a minute or more, awake: locks', () async {
+      final phone = Phone();
+      final timer = phone.timer();
       timer.markBackgrounded();
-      await Future.delayed(const Duration(milliseconds: 60));
-
-      expect(timer.shouldLockOnResume(const Duration(milliseconds: 30)), isTrue);
+      phone.awake(const Duration(seconds: 61));
+      expect(await timer.shouldLockOnResume(minute), isTrue);
     });
 
-    test('a second markBackgrounded before resume does not restart the clock', () async {
-      final timer = AutoLockTimer();
+    test('17 Dec 2026: a phone that slept for an hour locks, though the stopwatch saw two seconds', () async {
+      final phone = Phone();
+      final timer = phone.timer();
       timer.markBackgrounded();
-      await Future.delayed(const Duration(milliseconds: 40));
-      timer.markBackgrounded(); // must be a no-op -- already running
-      await Future.delayed(const Duration(milliseconds: 40));
-
-      // ~80ms have elapsed since the FIRST markBackgrounded call. If the
-      // second call had wrongly restarted the clock, only ~40ms would have
-      // elapsed and this threshold would not be met.
-      expect(timer.shouldLockOnResume(const Duration(milliseconds: 60)), isTrue);
+      phone.awake(const Duration(seconds: 1));
+      phone.sleep(const Duration(hours: 1));
+      phone.awake(const Duration(seconds: 1));
+      expect(phone.stopwatch.elapsed, const Duration(seconds: 2), reason: 'what the old timer measured');
+      expect(await timer.shouldLockOnResume(minute), isTrue);
     });
 
-    test('resets on resume so a stale result never carries into the next cycle', () async {
-      final timer = AutoLockTimer();
+    test('the wall clock wound back an hour while the phone slept: the boot clock still locks it', () async {
+      final phone = Phone();
+      final timer = phone.timer();
       timer.markBackgrounded();
-      await Future.delayed(const Duration(milliseconds: 60));
-      expect(timer.shouldLockOnResume(const Duration(milliseconds: 30)), isTrue);
-
-      // Calling again immediately, with no new markBackgrounded in between,
-      // must not still report true from leftover state.
-      expect(timer.shouldLockOnResume(const Duration(milliseconds: 30)), isFalse);
+      phone.sleep(const Duration(minutes: 10));
+      phone.wall = phone.wall.subtract(const Duration(hours: 1));
+      expect(await timer.shouldLockOnResume(minute), isTrue);
     });
 
-    test('a full background/resume/background/resume cycle measures each away-period independently', () async {
-      final timer = AutoLockTimer();
+    test('the wall clock wound back while the phone stayed awake: the stopwatch still locks it (2026-09-06)', () async {
+      final phone = Phone()..hasBootClock = false;
+      final timer = phone.timer();
+      timer.markBackgrounded();
+      phone.awake(const Duration(minutes: 5));
+      phone.wall = phone.wall.subtract(const Duration(hours: 1));
+      expect(await timer.shouldLockOnResume(minute), isTrue);
+    });
+
+    test('no boot clock (iOS) or a broken channel: a sleep is still counted by the wall clock', () async {
+      for (final broken in [false, true]) {
+        final phone = Phone()
+          ..hasBootClock = false
+          ..bootClockBroken = broken;
+        final timer = phone.timer();
+        timer.markBackgrounded();
+        phone.sleep(const Duration(minutes: 30));
+        expect(await timer.shouldLockOnResume(minute), isTrue, reason: broken ? 'broken channel' : 'no boot clock');
+      }
+    });
+
+    test('a second markBackgrounded before resume does not restart the clocks', () async {
+      final phone = Phone();
+      final timer = phone.timer();
+      timer.markBackgrounded();
+      phone.awake(const Duration(seconds: 40));
+      timer.markBackgrounded(); // must be a no-op
+      phone.awake(const Duration(seconds: 40));
+      expect(await timer.shouldLockOnResume(minute), isTrue);
+    });
+
+    test('it resets on resume, so a stale result never carries into the next cycle', () async {
+      final phone = Phone();
+      final timer = phone.timer();
+      timer.markBackgrounded();
+      phone.sleep(const Duration(minutes: 5));
+      expect(await timer.shouldLockOnResume(minute), isTrue);
+      expect(await timer.shouldLockOnResume(minute), isFalse);
 
       timer.markBackgrounded();
-      await Future.delayed(const Duration(milliseconds: 10));
-      expect(timer.shouldLockOnResume(const Duration(milliseconds: 100)), isFalse); // away briefly
-
-      timer.markBackgrounded();
-      await Future.delayed(const Duration(milliseconds: 60));
-      expect(timer.shouldLockOnResume(const Duration(milliseconds: 30)), isTrue); // away long enough this time
+      phone.awake(const Duration(seconds: 5));
+      expect(await timer.shouldLockOnResume(minute), isFalse, reason: 'the new away-period is measured on its own');
     });
   });
 }

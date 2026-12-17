@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:silvora_app/screens/auth_gate.dart';
 import 'package:silvora_app/screens/device_security_gate.dart';
+import 'package:silvora_app/services/session_lock_service.dart';
 import 'package:silvora_app/services/vault_service.dart';
 import 'package:silvora_app/state/secure_state.dart';
 import 'package:silvora_app/theme/silvora_theme.dart';
 import 'package:silvora_app/utils/auto_lock_timer.dart';
+import 'package:silvora_app/utils/session_lock.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -19,24 +21,35 @@ class SilvoraApp extends StatefulWidget {
 }
 
 class _SilvoraAppState extends State<SilvoraApp> with WidgetsBindingObserver {
-  // Auto-lock: if the app stays backgrounded (or the screen is off) longer than
-  // this, the in-memory master key is wiped and the user must re-enter their
-  // password. Protects an unlocked vault on a lost or borrowed phone. The short
-  // grace tolerates brief app-switches (file picker, share sheet) without
-  // locking mid-flow.
-  static const Duration _autoLockAfter = Duration(minutes: 1);
-
   final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
-  // Monotonic (not wall-clock) timer -- see auto_lock_timer.dart for why:
-  // a plain DateTime.now() comparison can be defeated by winding the
-  // device's system clock backward while the phone sits unlocked and
-  // backgrounded.
-  final AutoLockTimer _autoLockTimer = AutoLockTimer();
+
+  // Auto-lock (utils/session_lock.dart): the in-memory master key is wiped
+  // and the password asked again the moment the screen turns off, and after
+  // a minute away (Home, another app). Protects an unlocked vault on a lost
+  // or borrowed phone; the minute lets a quick trip to the file picker, the
+  // share sheet or another app come back without the password. The away
+  // time counts the phone's sleep and cannot be wound back
+  // (utils/auto_lock_timer.dart).
+  late final SessionLock _sessionLock = SessionLock(
+    timer: AutoLockTimer(bootMillis: SessionLockService.bootMillis),
+    isUnlocked: () => SecureState.isUnlocked,
+    lock: _lockNow,
+    takeScreenOff: SessionLockService.takeScreenOff,
+  );
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    SessionLockService.listen(_sessionLock.screenOff);
+  }
+
+  void _lockNow() {
+    VaultService.lock();
+    _navKey.currentState?.pushAndRemoveUntil(
+      MaterialPageRoute(builder: (_) => const AuthGate()),
+      (route) => false,
+    );
   }
 
   @override
@@ -47,21 +60,7 @@ class _SilvoraAppState extends State<SilvoraApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
-      _autoLockTimer.markBackgrounded();
-    } else if (state == AppLifecycleState.resumed) {
-      // Always evaluate (and let it reset its internal clock) regardless of
-      // whether the vault is currently unlocked, so a stale running timer
-      // never carries over into the next background/resume cycle.
-      final wasAwayTooLong = _autoLockTimer.shouldLockOnResume(_autoLockAfter);
-      if (SecureState.isUnlocked && wasAwayTooLong) {
-        VaultService.lock();
-        _navKey.currentState?.pushAndRemoveUntil(
-          MaterialPageRoute(builder: (_) => const AuthGate()),
-          (route) => false,
-        );
-      }
-    }
+    _sessionLock.lifecycle(state);
   }
 
   @override

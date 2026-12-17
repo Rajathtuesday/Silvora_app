@@ -1,12 +1,18 @@
 package cloud.silvora.app
 
+import android.content.BroadcastReceiver
 import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.WindowManager
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -19,6 +25,24 @@ import java.util.concurrent.TimeoutException
 class MainActivity : FlutterActivity() {
     private val channelName = "silvora/mediastore"
     private val securityChannelName = "silvora/device_security"
+    private val sessionLockChannelName = "silvora/session_lock"
+
+    // The vault locks when the screen turns off (lib/main.dart). Android
+    // gives an app no lifecycle event that tells "screen off" apart from
+    // "pressed Home", so this listens for the system's own screen-off
+    // broadcast, for as long as the activity lives (also while Silvora is
+    // in the background). screenWentOff is the same news kept for the next
+    // resume, in case Dart was not listening yet when it came.
+    private var sessionLockChannel: MethodChannel? = null
+    private var screenWentOff = false
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_SCREEN_OFF) return
+            screenWentOff = true
+            sessionLockChannel?.invokeMethod("screenOff", null)
+        }
+    }
+    private var screenOffRegistered = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Explicit edge-to-edge opt-in for Android 15+ (targetSdk 36 here).
@@ -79,6 +103,43 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        sessionLockChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, sessionLockChannelName)
+            .apply {
+                setMethodCallHandler { call, result ->
+                    when (call.method) {
+                        // Milliseconds since boot, deep sleep included, and not
+                        // settable by the user. Dart's Stopwatch stops while the
+                        // phone sleeps (CLOCK_MONOTONIC), so a phone locked for
+                        // an hour measured as seconds away and never locked.
+                        "elapsedRealtime" -> result.success(SystemClock.elapsedRealtime())
+                        // Whether the screen went off since the last ask; asking clears it.
+                        "takeScreenOff" -> {
+                            result.success(screenWentOff)
+                            screenWentOff = false
+                        }
+                        else -> result.notImplemented()
+                    }
+                }
+            }
+        if (!screenOffRegistered) {
+            // A system broadcast still reaches a receiver that is not exported.
+            ContextCompat.registerReceiver(
+                this, screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            screenOffRegistered = true
+        }
+    }
+
+    override fun onDestroy() {
+        if (screenOffRegistered) {
+            unregisterReceiver(screenOffReceiver)
+            screenOffRegistered = false
+        }
+        sessionLockChannel?.setMethodCallHandler(null)
+        sessionLockChannel = null
+        super.onDestroy()
     }
 
     /**
