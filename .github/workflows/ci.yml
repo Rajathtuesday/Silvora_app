@@ -9,7 +9,7 @@ jobs:
   analyze-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The same Flutter the Play bundles are built with, so this checks what
       # ships. Unpinned, "stable" moved to 3.50.3 on 17 Dec 2026, which marks
