@@ -14,6 +14,8 @@ project history. For anything earlier, `git log` is the source of truth.
 
 ### Added
 - **Upload several files at once.** The picker allows many files; each is encrypted and sent one at a time with the same resumable chunked upload, the screen shows "File X of N", files waiting or failed can be removed, and a failed file can be retried without sending the finished ones again. If the app closes mid-way, the next visit offers to resume the file that was half sent and the ones still waiting. Tests: `test/upload_queue_test.dart`.
+- **Choosing files no longer locks the vault behind the picker.** Found on a vivo phone (Android 12): picking 3 files took over a minute, the one minute rule locked the vault while the picker was open, and the choice was lost. Silvora's own file picker now gets 10 minutes (`SessionLock.whilePicking`); the screen turning off still locks at once, and the next ordinary trip to Home is back on the one minute rule. Tests: `test/session_lock_test.dart` (8 new).
+- **A debug build installs beside the Play Store app** as "Silvora Debug" (`cloud.silvora.app.debug`), so testing on a real phone never means uninstalling Silvora and losing its downloaded files. Release builds are unchanged.
 
 ---
 

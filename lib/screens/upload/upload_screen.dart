@@ -13,6 +13,7 @@ import '../files/file_list_screen.dart';
 import '../../state/secure_state.dart';
 import '../../crypto/hkdf.dart';
 import '../../theme/silvora_theme.dart';
+import '../../utils/session_lock.dart';
 
 /// What one file's upload came to.
 enum _Outcome { done, stopped, problem }
@@ -136,7 +137,11 @@ class _UploadScreenState extends State<UploadScreen> {
   }
 
   Future<void> _pickFiles() async {
-    final result = await FilePicker.platform.pickFiles(allowMultiple: true);
+    // Choosing several files can take minutes: the picker gets the longer
+    // allowance (session_lock.dart); the screen going off still locks.
+    final result = await SessionLock.whilePicking(
+      () => FilePicker.platform.pickFiles(allowMultiple: true),
+    );
     if (result == null || !mounted) return;
 
     final picked = <UploadItem>[];

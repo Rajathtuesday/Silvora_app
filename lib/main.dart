@@ -41,6 +41,7 @@ class _SilvoraAppState extends State<SilvoraApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    SessionLock.active = _sessionLock;
     SessionLockService.listen(_sessionLock.screenOff);
   }
 

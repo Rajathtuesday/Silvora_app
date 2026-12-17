@@ -86,4 +86,84 @@ void main() {
       expect(rig.locks, 0);
     });
   });
+
+  group('SessionLock while Silvora\'s own file picker is open (17 Dec 2026)', () {
+    // Found on a vivo phone: choosing 3 files took over a minute, and the
+    // vault locked behind the picker and lost the selection.
+
+    /// Opens the picker, spends [inPicker] in it, comes back. [answerFirst]:
+    /// the picker's answer reaches Dart before the resume does.
+    Future<bool> pickFor(Rig rig, Duration inPicker, {bool answerFirst = false}) async {
+      late bool locked;
+      await rig.lock.picking(() async {
+        await rig.lock.lifecycle(AppLifecycleState.inactive);
+        await rig.lock.lifecycle(AppLifecycleState.paused);
+        rig.phone.awake(inPicker);
+        if (!answerFirst) locked = await rig.lock.lifecycle(AppLifecycleState.resumed);
+        return 'files';
+      });
+      if (answerFirst) locked = await rig.lock.lifecycle(AppLifecycleState.resumed);
+      return locked;
+    }
+
+    test('five minutes choosing files does not lock', () async {
+      final rig = Rig();
+      expect(await pickFor(rig, const Duration(minutes: 5)), isFalse);
+      expect(rig.unlocked, isTrue);
+    });
+
+    test('the same when the picker answers before the app resumes', () async {
+      final rig = Rig();
+      expect(await pickFor(rig, const Duration(minutes: 5), answerFirst: true), isFalse);
+    });
+
+    test('more than ten minutes in the picker locks', () async {
+      final rig = Rig();
+      expect(await pickFor(rig, const Duration(minutes: 11)), isTrue);
+    });
+
+    test('the screen turning off while picking still locks at once', () async {
+      final rig = Rig();
+      await rig.lock.picking(() async {
+        await rig.lock.lifecycle(AppLifecycleState.paused);
+        rig.lock.screenOff();
+        return null;
+      });
+      expect(rig.locks, 1);
+    });
+
+    test('after the picker, an ordinary two minutes at Home locks again', () async {
+      final rig = Rig();
+      expect(await pickFor(rig, const Duration(minutes: 3)), isFalse);
+      expect(await rig.homeAndBack(const Duration(minutes: 2)), isTrue);
+    });
+
+    test('screens reach the app\'s lock through SessionLock.whilePicking', () async {
+      final rig = Rig();
+      SessionLock.active = rig.lock;
+      addTearDown(() => SessionLock.active = null);
+      final answer = await SessionLock.whilePicking(() async {
+        await rig.lock.lifecycle(AppLifecycleState.paused);
+        rig.phone.awake(const Duration(minutes: 4));
+        await rig.lock.lifecycle(AppLifecycleState.resumed);
+        return 'files';
+      });
+      expect(answer, 'files');
+      expect(rig.locks, 0);
+    });
+
+    test('with no app lock (a widget test), whilePicking just runs the picker', () async {
+      SessionLock.active = null;
+      expect(await SessionLock.whilePicking(() async => 7), 7);
+    });
+
+    test('a picker that never opened leaves the one minute rule in place', () async {
+      final rig = Rig();
+      await expectLater(
+        rig.lock.picking<void>(() async => throw Exception('no picker')),
+        throwsException,
+      );
+      expect(await rig.homeAndBack(const Duration(minutes: 2)), isTrue);
+    });
+  });
 }

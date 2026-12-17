@@ -86,6 +86,7 @@ android {
         targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        manifestPlaceholders["appLabel"] = "Silvora"
     }
 
     signingConfigs {
@@ -100,6 +101,13 @@ android {
     }
 
     buildTypes {
+        // A debug build installs beside the Play Store app (its own package,
+        // "Silvora Debug"), so testing on a real phone never means
+        // uninstalling Silvora and losing its downloaded files.
+        debug {
+            applicationIdSuffix = ".debug"
+            manifestPlaceholders["appLabel"] = "Silvora Debug"
+        }
         release {
             signingConfig = if (keystorePropertiesFile.exists()) {
                 signingConfigs.getByName("release")
