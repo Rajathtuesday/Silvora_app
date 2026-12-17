@@ -6,7 +6,7 @@ project history. For anything earlier, `git log` is the source of truth.
 
 ---
 
-## 2026-12-17 (1.0.8+9, not released yet)
+## 2026-12-17 (1.0.8+10, not released yet; version code 9 was already taken on Play)
 
 ### Fixed
 - **Locking the phone did not lock Silvora.** The away timer used Dart's `Stopwatch`, which on Android counts on a clock that stops while the phone sleeps, so an hour with the screen off measured as a few seconds. Silvora now locks the moment the screen turns off (a screen-off listener in `MainActivity.kt`, channel `silvora/session_lock`), and when it comes back after more than a minute away it takes the longest of three clocks: the stopwatch, the wall clock and Android's boot clock (`SystemClock.elapsedRealtime`, which counts sleep and can't be changed by the user). Winding the phone's clock back still can't stretch the time. Tests: `test/auto_lock_timer_test.dart` (the sleep case fails on the old timer), `test/session_lock_test.dart`.
